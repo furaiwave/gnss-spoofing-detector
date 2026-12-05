@@ -1,0 +1,4 @@
+/node_modules
+/apps/gnss-processor/target
+/apps/frontend/node_modules
+/apps/gateway/node_modules

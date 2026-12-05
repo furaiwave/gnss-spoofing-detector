@@ -1,0 +1,14 @@
+{
+  "name": "@gnss-detector/gnss-processor",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "cargo build --release",
+    "start": "node start-processor.js",
+    "dev": "cargo run",
+    "test": "cargo test",
+    "clean": "cargo clean"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
