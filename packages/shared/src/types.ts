@@ -27,6 +27,17 @@ export interface SignalQuality {
   doppler: number[];
 }
 
+/**
+ * One satellite signal in one epoch.
+ *
+ * Units expected by the detector (the consistency check relies on them):
+ * - `pseudorange` and `carrierPhase` in metres. Receivers that output the carrier phase in
+ *   cycles (RINEX, most receiver APIs) must multiply it by the carrier wavelength first.
+ * - `doppler` in Hz with the RINEX sign: doppler = -rangeRate / wavelength
+ *   (positive for an approaching satellite).
+ * - `cn0` in dB-Hz, `snr` in dB, `elevation`/`azimuth` in degrees.
+ * - `position.timestamp` in milliseconds since the Unix epoch, GNSS-derived.
+ */
 export interface RawMeasurement {
   satelliteId: string;
   constellation: Constellation;

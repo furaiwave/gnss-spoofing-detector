@@ -1,5 +1,7 @@
 use crate::models::*;
 use crate::statistical::*;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use crate::statistical::{median_f64, median_absolute_deviation};
 
 pub struct SignalAnalyzer {
@@ -8,11 +10,19 @@ pub struct SignalAnalyzer {
     multipath_threshold: f64,
     snr_threshold_low: f64,
     snr_threshold_high: f64,
+    uniform_cn0_std_max: f64,
+    min_sats_for_uniformity: usize,
+    uniform_cn0_epochs: u32,
+    uniform_streaks: Mutex<HashMap<String, u32>>,
 }
 
 impl SignalAnalyzer {
     pub fn new() -> Self {
         Self {
+            uniform_cn0_std_max: 1.5, // dB-Hz
+            min_sats_for_uniformity: 6,
+            uniform_cn0_epochs: 3,
+            uniform_streaks: Mutex::new(HashMap::new()),
             cn0_threshold_low: 25.0,  // dB-Hz
             cn0_threshold_high: 55.0, // dB-Hz
             multipath_threshold: 0.5, // normalized
@@ -29,7 +39,7 @@ impl SignalAnalyzer {
         let mean_cn0 = mean(&cn0_values);
         let std_cn0 = std_dev(&cn0_values, mean_cn0);
         let mean_snr = mean(&snr_values);
-        let std_snr = std_dev(&snr_values, mean_snr);
+        let _std_snr = std_dev(&snr_values, mean_snr);
 
         // Detect outliers using modified Z-score
         let outliers = detect_outliers_modified_zscore(&cn0_values, 3.5);
@@ -49,11 +59,51 @@ impl SignalAnalyzer {
         // Generate anomalies
         let mut anomalies = Vec::new();
 
+        // A weak signal on one satellite is normal (blockage, low elevation, foliage) and is
+        // not a spoofing indicator by itself: it is reported with low severity. Many weak
+        // signals at once point to jamming / interference and are reported as one high anomaly.
+        let n_sats = cn0_values.len();
+        if n_sats >= 4 && low_cn0_count * 2 >= n_sats {
+            anomalies.push(Anomaly {
+                anomaly_type: AnomalyType::SignalPowerAnomaly,
+                severity: AnomalySeverity::High,
+                description: format!("Widespread low C/N0 on {}/{} satellites (possible jamming)", low_cn0_count, n_sats),
+                value: low_cn0_count as f64,
+                threshold: (n_sats as f64 / 2.0).ceil(),
+                satellite_id: None,
+            });
+        }
+
+        // Spoofed signals come from one transmitter, so their C/N0 values are unusually
+        // uniform, whereas authentic signals spread by several dB with elevation and fading.
+        // Required on several consecutive epochs: a single epoch with a small spread happens
+        // by chance with few satellites, a spoofer keeps it up.
+        let uniform_now = n_sats >= self.min_sats_for_uniformity && std_cn0 < self.uniform_cn0_std_max;
+        let uniform_streak = {
+            let mut streaks = self.uniform_streaks.lock().unwrap_or_else(|e| e.into_inner());
+            let streak = streaks.entry(measurement.vehicle_id.clone()).or_insert(0);
+            *streak = if uniform_now { *streak + 1 } else { 0 };
+            *streak
+        };
+        if uniform_streak >= self.uniform_cn0_epochs {
+            anomalies.push(Anomaly {
+                anomaly_type: AnomalyType::SignalPowerAnomaly,
+                severity: AnomalySeverity::High,
+                description: format!(
+                    "Suspiciously uniform C/N0 across {} satellites: std {:.2} dB-Hz (single-source signature)",
+                    n_sats, std_cn0
+                ),
+                value: std_cn0,
+                threshold: self.uniform_cn0_std_max,
+                satellite_id: None,
+            });
+        }
+
         for (i, &cn0) in cn0_values.iter().enumerate() {
             if cn0 < self.cn0_threshold_low {
                 anomalies.push(Anomaly {
                     anomaly_type: AnomalyType::SignalPowerAnomaly,
-                    severity: if cn0 < 15.0 { AnomalySeverity::Critical } else { AnomalySeverity::High },
+                    severity: if cn0 < 15.0 { AnomalySeverity::Medium } else { AnomalySeverity::Low },
                     description: format!("Low C/N0 detected: {:.1} dB-Hz", cn0),
                     value: cn0,
                     threshold: self.cn0_threshold_low,
@@ -75,7 +125,7 @@ impl SignalAnalyzer {
             if mp > self.multipath_threshold {
                 anomalies.push(Anomaly {
                     anomaly_type: AnomalyType::MultipathSpike,
-                    severity: if mp > 0.8 { AnomalySeverity::High } else { AnomalySeverity::Medium },
+                    severity: if mp > 0.8 { AnomalySeverity::Medium } else { AnomalySeverity::Low },
                     description: format!("High multipath indicator: {:.2}", mp),
                     value: mp,
                     threshold: self.multipath_threshold,
@@ -88,7 +138,7 @@ impl SignalAnalyzer {
             if snr < self.snr_threshold_low {
                 anomalies.push(Anomaly {
                     anomaly_type: AnomalyType::SignalPowerAnomaly,
-                    severity: if snr < 20.0 { AnomalySeverity::Critical } else { AnomalySeverity::High },
+                    severity: if snr < 20.0 { AnomalySeverity::Medium } else { AnomalySeverity::Low },
                     description: format!("Low SNR detected: {:.1} dB", snr),
                     value: snr,
                     threshold: self.snr_threshold_low,
@@ -119,7 +169,7 @@ impl SignalAnalyzer {
         // Cross-constellation C/N0 consistency check
         if constellation_cn0.len() >= 2 {
             let mut constellation_means: Vec<f64> = constellation_cn0.values().map(|v| mean(v)).collect();
-            constellation_means.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            constellation_means.sort_by(|a, b| a.total_cmp(b));
             let median = median_f64(&constellation_means);
             let mad = median_absolute_deviation(&constellation_means, median);
             if mad > 6.0 {

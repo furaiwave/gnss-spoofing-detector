@@ -126,7 +126,7 @@ impl GeometryAnalyzer {
         }
 
         // Sort azimuths
-        azimuths.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        azimuths.sort_by(|a, b| a.total_cmp(b));
 
         // Calculate azimuth gaps
         let mut max_azimuth_gap = 0.0;
@@ -144,7 +144,7 @@ impl GeometryAnalyzer {
 
         // Elevation distribution
         let mut sorted_elevations = elevations.clone();
-        sorted_elevations.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sorted_elevations.sort_by(|a, b| a.total_cmp(b));
         
         // Calculate elevation gaps
         let mut max_elevation_gap = 0.0;

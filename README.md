@@ -138,9 +138,17 @@ npm run build
 - Cross-satellite consistency
 
 ### Consistency Checking
-- Least-squares position solution residuals
-- Pseudorange/carrier phase residual analysis
-- Systematic bias detection (common spoofing indicator)
+Needs no ephemeris; works on epoch-to-epoch relations of each satellite signal:
+- Change of (pseudorange − carrier phase) between epochs: small for authentic signals,
+  large when a spoofer jumps the code phase (code-carrier divergence)
+- Carrier-phase change vs. integrated Doppler: breaks on phase jumps / relayed signals
+- Isolated single-satellite violations are low severity (cycle slips are normal in cities);
+  a violation shared by many satellites at once is the spoofing signature
+- Common-mode pseudorange bias
+
+**Input units** (see `packages/shared/src/types.ts`): `pseudorange` and `carrierPhase` in
+metres (convert receiver cycles by multiplying with the wavelength), `doppler` in Hz with
+`doppler = -rangeRate / wavelength`, `position.timestamp` in ms since the Unix epoch.
 
 ### Geometry Analysis
 - PDOP/HDOP/VDOP threshold monitoring
@@ -156,6 +164,68 @@ npm run build
 - CUSUM changepoint detection for sudden changes
 - Pattern matching for replay attacks
 - Meaconing detection (delayed retransmission)
+
+## Evaluation
+
+The detector is evaluated offline on simulated scenarios (`apps/gnss-processor/src/sim.rs`):
+a vehicle driving or parked, in open sky or an urban canyon, with no attack or one of five
+attacks starting at t = 120 s. The simulator is seeded, so every number below is reproducible.
+
+```bash
+npm run evaluate                      # 20 runs per scenario, prints the table
+npm run evaluate -- --causes          # + most frequent causes of false alarms / warnings
+npm run evaluate -- --runs 50 --markdown
+npm run test:processor                # cargo test: pins these properties as tests
+```
+
+Results, 20 runs per scenario (300 s each), alarm = risk level Danger/Critical:
+
+| Scenario | Detected within 30 s | Median delay | Attacked epochs flagged | False alarms (clean epochs) | Warnings on clean |
+|---|---|---|---|---|---|
+| clean_open_driving | – | – | – | 0.0% | 0.0% |
+| clean_open_parked | – | – | – | 0.0% | 0.0% |
+| clean_urban_driving | – | – | – | 0.0% | 17.0% |
+| position_jump (800 m) | 20/20 | 0 s | 100% | – | – |
+| drag_off (3 m/s) | 20/20 | 2 s | 98.9% | – | – |
+| meaconing (2 km) | 20/20 | 0 s | 1.1% | – | – |
+| replay_driving (lag 90 s) | 20/20 | 0 s | 46.1% | – | – |
+| replay_parked (lag 90 s) | 20/20 | 0 s | 7.2% | – | – |
+| time_shift (5 s) | 20/20 | 0 s | 100% | – | – |
+
+Same scenarios on the original code (commit `183fa38`, only the reference clock made
+injectable so that it can be run on simulated time): precision 43.2%, false-positive rate
+52.5%, about 1900 false alarms per hour of clean operation, and an arithmetic overflow when a
+timestamp went backwards (a panic in debug builds, silent wrap-around in release). Causes found and fixed while building the harness:
+
+- the consistency check drew its residuals from `rand::random()`, so the same input gave
+  different verdicts; it now uses the signal relations described above;
+- the "systematic bias" check looked at absolute values, so it fired on every epoch;
+- the meaconing time check compared an epoch with itself and fired on every epoch;
+  timestamp subtraction on `u64` overflowed when a timestamp went backwards;
+- the replay check flagged parked vehicles and ordinary driving (5-25 m/s in the simulation)
+  as a replay, because its similarity tolerances were 1 km / 50 dB-Hz;
+- the time-drift regression was numerically unstable (squares of epoch milliseconds), and
+  the time-jump check compared the sample with itself;
+- one weak satellite (blockage, multipath) was a High anomaly and therefore an alarm;
+- `E5a`/`E5b` were serialised as `E5A`/`E5B`, unlike the shared TypeScript type.
+
+### Limitations of this evaluation
+
+- **Simulated, not real data.** The simulator reproduces the signal relations the detectors
+  use, with Gaussian noise. It is not an RF simulator and the attack models are the author's
+  assumptions; results show how the logic behaves on them, not how it would fare against a
+  real SDR spoofer. Thresholds were set on the same simulator, so the numbers are optimistic.
+  Validation on recorded data (e.g. the TEXBAT spoofing dataset) is still to be done.
+- **Event-type attacks are flagged at onset only.** After a meaconing jump the stream is
+  internally consistent again, so only the first epoch(s) alarm. Operationally this needs an
+  alert latch (keep the vehicle flagged until acknowledged); the gateway does not do this yet.
+- **Replay is detected only against recordings already seen.** The detector remembers 10
+  minutes (600 epochs) per vehicle; replayed content it has never seen is indistinguishable
+  from live data, and a parked receiver repeats legitimately (replay checks are skipped).
+- **Urban canyon:** 17% of clean epochs raise a Warning (multipath, low SNR); no alarms.
+- **Single-source C/N0 check** needs ≥ 6 satellites and 3 consecutive epochs.
+- **The gateway still runs on mock data** (`telemetry.service.ts` seeds fixed vehicles);
+  the web UI is not yet fed by this processor with real measurements.
 
 ## Configuration
 

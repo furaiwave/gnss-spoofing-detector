@@ -13,6 +13,8 @@
     "start:processor": "npm run start --workspace=apps/gnss-processor",
     "build": "npm run build --workspaces",
     "dev": "npm run start",
+    "evaluate": "npm run evaluate --workspace=apps/gnss-processor --",
+    "test:processor": "npm run test --workspace=apps/gnss-processor",
     "install:all": "npm install && npm run install:rust",
     "install:rust": "cd apps/gnss-processor && cargo build --release"
   },

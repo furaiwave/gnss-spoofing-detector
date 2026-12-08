@@ -18,7 +18,9 @@ struct MeasurementSnapshot {
 impl StatisticalDetector {
     pub fn new() -> Self {
         Self {
-            window_size: 50,
+            // 10 minutes at 1 Hz. Replay detection can only recognise a recording that is
+            // still inside this window, so it bounds the replay lag that can be caught.
+            window_size: 600,
             history: std::collections::HashMap::new(),
         }
     }
@@ -83,8 +85,11 @@ impl StatisticalDetector {
         // CUSUM for C/N0 mean
         let cn0_means: Vec<f64> = history.iter().map(|s| s.cn0_mean).collect();
         let cn0_changes = detect_changepoints(&cn0_means, 2.0);
-        
-        for &idx in &cn0_changes {
+
+        // Only the newest epoch is evaluated. Re-scanning the whole window on every call
+        // re-reported one single event for the next `window_size` epochs.
+        let newest = history.len() - 1;
+        for &idx in cn0_changes.iter().filter(|&&i| i == newest) {
             if idx > 0 && idx < history.len() {
                 let change_magnitude = (cn0_means[idx] - cn0_means[idx - 1]).abs();
                 if change_magnitude > 10.0 { // > 10 dB-Hz sudden change
@@ -100,48 +105,45 @@ impl StatisticalDetector {
             }
         }
 
-        // CUSUM for position
-        let positions: Vec<(f64, f64)> = history.iter()
-            .map(|s| (s.position.latitude, s.position.longitude))
-            .collect();
-        
-        for i in 1..positions.len() {
+        // Kinematic plausibility of the newest epoch, using the real time step between epochs.
+        let cur = &history[newest];
+        let prev = &history[newest - 1];
+        let dt = (cur._timestamp as i64 - prev._timestamp as i64) as f64 / 1000.0;
+        if dt > 0.0 {
             let dist = haversine_distance(
-                positions[i-1].0, positions[i-1].1,
-                positions[i].0, positions[i].1
+                prev.position.latitude, prev.position.longitude,
+                cur.position.latitude, cur.position.longitude,
             );
-            // If position jumps more than 100m in one epoch (assuming 1Hz)
-            if dist > 100.0 {
+            let speed = dist / dt;
+            const MAX_SPEED_MPS: f64 = 100.0; // 360 km/h: far beyond any fleet vehicle
+            if speed > MAX_SPEED_MPS {
                 anomalies.push(Anomaly {
                     anomaly_type: AnomalyType::ReplayAttack,
-                    severity: if dist > 1000.0 { AnomalySeverity::Critical } else { AnomalySeverity::High },
-                    description: format!("Position jump detected: {:.1} meters", dist),
-                    value: dist,
-                    threshold: 100.0,
+                    severity: if speed > 10.0 * MAX_SPEED_MPS { AnomalySeverity::Critical } else { AnomalySeverity::High },
+                    description: format!("Position jump detected: {:.1} meters in {:.1} s", dist, dt),
+                    value: speed,
+                    threshold: MAX_SPEED_MPS,
                     satellite_id: None,
                 });
             }
-        }
 
-        // CUSUM for velocity (derived from position)
-        if history.len() >= 3 {
-            for i in 2..history.len() {
-                let dist1 = haversine_distance(
-                    history[i-2].position.latitude, history[i-2].position.longitude,
-                    history[i-1].position.latitude, history[i-1].position.longitude
-                );
-                let dist2 = haversine_distance(
-                    history[i-1].position.latitude, history[i-1].position.longitude,
-                    history[i].position.latitude, history[i].position.longitude
-                );
-                let accel = (dist2 - dist1).abs();
-                if accel > 50.0 { // > 50 m/s^2 acceleration (assuming 1Hz)
+            // Acceleration from the previous step's speed
+            let pprev = &history[newest - 2];
+            let dt_prev = (prev._timestamp as i64 - pprev._timestamp as i64) as f64 / 1000.0;
+            if dt_prev > 0.0 {
+                let prev_speed = haversine_distance(
+                    pprev.position.latitude, pprev.position.longitude,
+                    prev.position.latitude, prev.position.longitude,
+                ) / dt_prev;
+                let accel = (speed - prev_speed).abs() / dt;
+                const MAX_ACCEL_MPS2: f64 = 50.0;
+                if accel > MAX_ACCEL_MPS2 {
                     anomalies.push(Anomaly {
                         anomaly_type: AnomalyType::SignalPowerAnomaly,
                         severity: AnomalySeverity::High,
                         description: format!("Abnormal acceleration detected: {:.1} m/s²", accel),
                         value: accel,
-                        threshold: 50.0,
+                        threshold: MAX_ACCEL_MPS2,
                         satellite_id: None,
                     });
                 }
@@ -163,6 +165,18 @@ impl StatisticalDetector {
         // Compare recent window with earlier windows
         let recent = &history[history.len()-10..];
         let earlier = &history[..history.len()-10];
+
+        // A stationary receiver repeats itself legitimately, so a repeated pattern
+        // only means something when the vehicle actually moved during the window.
+        let path_length: f64 = recent.windows(2)
+            .map(|w| haversine_distance(
+                w[0].position.latitude, w[0].position.longitude,
+                w[1].position.latitude, w[1].position.longitude,
+            ))
+            .sum();
+        if path_length < 20.0 {
+            return;
+        }
 
         for i in 0..=earlier.len()-10 {
             let window = &earlier[i..i+10];
@@ -229,19 +243,26 @@ impl StatisticalDetector {
         }
 
         // Check for consistent time delay
-        if history.len() >= 3 {
-            let time_diffs: Vec<u64> = history.windows(2).map(|w| w[1]._timestamp - w[0]._timestamp).collect();
-            let mean_dt = time_diffs.iter().sum::<u64>() as f64 / time_diffs.len() as f64;
-            let current_dt = current.position.timestamp - history[history.len()-1]._timestamp;
-            if (current_dt as f64 - mean_dt).abs() > 2.0 { // > 2ms deviation
-                anomalies.push(Anomaly {
-                    anomaly_type: AnomalyType::Meaconing,
-                    severity: AnomalySeverity::Medium,
-                    description: format!("Abnormal time delay pattern: {:.1}ms vs expected {:.1}ms", current_dt as f64, mean_dt),
-                    value: current_dt as f64,
-                    threshold: mean_dt + 2.0,
-                    satellite_id: None,
-                });
+        // `history` already contains the current epoch as its last element, so the current
+        // step is the last difference and the reference is the median of the earlier ones.
+        // (The old code compared the epoch with itself, giving 0 ms vs ~1000 ms, and
+        // panicked in release builds when a timestamp went backwards.)
+        if history.len() >= 4 {
+            let time_diffs: Vec<f64> = history.windows(2)
+                .map(|w| (w[1]._timestamp as i64 - w[0]._timestamp as i64) as f64)
+                .collect();
+            if let Some((&current_dt, earlier)) = time_diffs.split_last() {
+                let typical_dt = median_f64(earlier);
+                if (current_dt - typical_dt).abs() > 2.0 { // > 2 ms deviation
+                    anomalies.push(Anomaly {
+                        anomaly_type: AnomalyType::Meaconing,
+                        severity: AnomalySeverity::Medium,
+                        description: format!("Abnormal time delay pattern: {:.1}ms vs expected {:.1}ms", current_dt, typical_dt),
+                        value: current_dt,
+                        threshold: typical_dt + 2.0,
+                        satellite_id: None,
+                    });
+                }
             }
         }
     }
@@ -252,16 +273,20 @@ impl StatisticalDetector {
         existing_anomalies: &[Anomaly],
         anomalies: &mut Vec<Anomaly>,
     ) {
-        // Cross-reference anomalies across different detection methods
-        let mut sat_anomaly_count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        
+        // Cross-reference anomalies across different detection methods: count DISTINCT
+        // anomaly types per satellite. (Counting raw anomalies made a single weak signal,
+        // which legitimately trips C/N0, SNR and multipath checks together, look "correlated".)
+        let mut sat_anomaly_types: std::collections::HashMap<String, std::collections::HashSet<AnomalyType>> =
+            std::collections::HashMap::new();
+
         for a in existing_anomalies {
             if let Some(sat_id) = &a.satellite_id {
-                *sat_anomaly_count.entry(sat_id.clone()).or_insert(0) += 1;
+                sat_anomaly_types.entry(sat_id.clone()).or_default().insert(a.anomaly_type);
             }
         }
 
-        for (sat_id, count) in sat_anomaly_count {
+        for (sat_id, types) in sat_anomaly_types {
+            let count = types.len();
             if count >= 3 {
                 anomalies.push(Anomaly {
                     anomaly_type: AnomalyType::SignalPowerAnomaly,
@@ -282,14 +307,15 @@ impl StatisticalDetector {
 
         let mut similarity_sum = 0.0;
         for (sa, sb) in a.iter().zip(b.iter()) {
-            // Compare C/N0 mean
-            let cn0_sim = 1.0 - (sa.cn0_mean - sb.cn0_mean).abs() / 50.0;
-            // Compare position
+            // Compare C/N0 mean: identical within ~2 dB-Hz
+            let cn0_sim = (1.0 - (sa.cn0_mean - sb.cn0_mean).abs() / 2.0).max(0.0);
+            // Compare position: identical within ~10 m (receiver noise on a replayed signal).
+            // The old tolerances (50 dB-Hz / 1 km) rated any slow vehicle as "replayed".
             let pos_dist = haversine_distance(
                 sa.position.latitude, sa.position.longitude,
                 sb.position.latitude, sb.position.longitude
             );
-            let pos_sim = 1.0 - (pos_dist / 1000.0).min(1.0);
+            let pos_sim = (1.0 - pos_dist / 10.0).max(0.0);
             
             similarity_sum += (cn0_sim + pos_sim) / 2.0;
         }
@@ -356,8 +382,11 @@ pub fn detect_outliers_modified_zscore(values: &[f64], threshold: f64) -> Vec<f6
 
 pub fn median_f64(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let len = sorted.len();
+    if len == 0 {
+        return 0.0;
+    }
     if len % 2 == 0 {
         (sorted[len/2 - 1] + sorted[len/2]) / 2.0
     } else {

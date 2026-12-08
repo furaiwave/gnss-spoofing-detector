@@ -84,12 +84,32 @@ pub enum Frequency {
     L2,
     L5,
     E1,
+    // Container-level UPPERCASE would produce "E5A"/"E5B"; the shared TypeScript type uses "E5a"/"E5b".
+    #[serde(rename = "E5a")]
     E5a,
+    #[serde(rename = "E5b")]
     E5b,
     E6,
     B1,
     B2,
     B3,
+}
+
+impl Frequency {
+    /// Carrier wavelength in metres.
+    pub fn wavelength_m(&self) -> f64 {
+        const C: f64 = 299_792_458.0;
+        let mhz = match self {
+            Frequency::L1 | Frequency::E1 => 1575.42,
+            Frequency::L2 => 1227.60,
+            Frequency::L5 | Frequency::E5a => 1176.45,
+            Frequency::E5b | Frequency::B2 => 1207.14,
+            Frequency::E6 => 1278.75,
+            Frequency::B1 => 1561.098,
+            Frequency::B3 => 1268.52,
+        };
+        C / (mhz * 1.0e6)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

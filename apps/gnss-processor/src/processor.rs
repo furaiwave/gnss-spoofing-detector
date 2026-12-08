@@ -2,7 +2,7 @@ use crate::models::*;
 use crate::detection::*;
 use crate::signal_analysis::*;
 use crate::geometry::*;
-use crate::time_analysis::*;
+use crate::time_analysis::{Clock, TimeAnalyzer, system_clock};
 use crate::statistical::*;
 
 pub struct SpoofingProcessor {
@@ -15,10 +15,16 @@ pub struct SpoofingProcessor {
 
 impl SpoofingProcessor {
     pub fn new() -> Self {
+        Self::with_clock(system_clock())
+    }
+
+    /// Build a processor that takes its reference time from `clock` instead of the
+    /// system clock. Used by the simulator/evaluation harness and by tests.
+    pub fn with_clock(clock: Clock) -> Self {
         Self {
             signal_analyzer: SignalAnalyzer::new(),
             geometry_analyzer: GeometryAnalyzer::new(),
-            time_analyzer: TimeAnalyzer::new(),
+            time_analyzer: TimeAnalyzer::with_clock(clock),
             consistency_checker: ConsistencyChecker::new(),
             statistical_detector: StatisticalDetector::new(),
         }

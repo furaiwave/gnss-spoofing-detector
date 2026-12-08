@@ -1,4 +1,18 @@
-/node_modules
+# dependencies
+node_modules/
+/apps/*/node_modules
+
+# Rust build output
 /apps/gnss-processor/target
-/apps/frontend/node_modules
-/apps/gateway/node_modules
+
+# build output
+dist/
+*.tsbuildinfo
+# tsc output that ended up next to the sources of the shared package
+/packages/shared/src/*.js
+/packages/shared/src/*.js.map
+/packages/shared/src/*.d.ts
+
+# local environment overrides
+.env.local
+*.log
